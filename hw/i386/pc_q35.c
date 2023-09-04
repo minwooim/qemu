@@ -114,6 +114,23 @@ static int ehci_create_ich9_with_companions(PCIBus *bus, int slot)
     return 0;
 }
 
+static void pc_pltfrm_init(PCMachineState *pcms)
+{
+    DeviceState *pltfrm;
+    uint64_t pltfrm_base;
+
+    pltfrm = qdev_try_new("pltfrm");
+    if (!pltfrm)
+        return;
+
+    pltfrm_base = object_property_get_uint(OBJECT(pcms), "pltfrm-base", NULL);
+    if (!pltfrm_base)
+        return;
+
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(pltfrm), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(pltfrm), 0, pltfrm_base);
+}
+
 /* PC hardware initialisation */
 static void pc_q35_init(MachineState *machine)
 {
@@ -343,6 +360,8 @@ static void pc_q35_init(MachineState *machine)
                                x86_nvdimm_acpi_dsmio,
                                x86ms->fw_cfg, OBJECT(pcms));
     }
+
+    pc_pltfrm_init(pcms);
 }
 
 #define DEFINE_Q35_MACHINE(suffix, name, compatfn, optionfn) \

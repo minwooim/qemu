@@ -1765,6 +1765,30 @@ static void pc_machine_set_max_fw_size(Object *obj, Visitor *v,
     pcms->max_fw_size = value;
 }
 
+static void pc_machine_get_pltfrm_base(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    PCMachineState *pcms = PC_MACHINE(obj);
+    uint64_t value = pcms->pltfrm_base;
+
+    visit_type_size(v, name, &value, errp);
+}
+
+static void pc_machine_set_pltfrm_base(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    PCMachineState *pcms = PC_MACHINE(obj);
+    uint64_t value;
+
+    if (!visit_type_size(v, name, &value, errp)) {
+        return;
+    }
+
+    pcms->pltfrm_base = value;
+}
+
 
 static void pc_machine_initfn(Object *obj)
 {
@@ -1936,6 +1960,12 @@ static void pc_machine_class_init(ObjectClass *oc, void *data)
         NULL, NULL);
     object_class_property_set_description(oc, PC_MACHINE_SMBIOS_EP,
         "SMBIOS Entry Point type [32, 64]");
+
+    object_class_property_add(oc, "pltfrm-base", "uint64_t",
+        pc_machine_get_pltfrm_base, pc_machine_set_pltfrm_base,
+        NULL, NULL);
+    object_class_property_set_description(oc, "pltfrm-base",
+        "MMIO platform device start address");
 }
 
 static const TypeInfo pc_machine_info = {

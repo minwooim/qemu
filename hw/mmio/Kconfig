@@ -1,0 +1,3 @@
+config MMIO_DEV
+    bool
+    default y
