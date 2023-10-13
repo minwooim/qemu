@@ -3,18 +3,7 @@
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
 #include "exec/address-spaces.h"
-
-#define TYPE_PLTFRM            "pltfrm"
-#define PLTFRM(obj)            OBJECT_CHECK(PltfrmState, (obj), TYPE_PLTFRM)
-
-typedef struct {
-    SysBusDevice parent_obj;
-    MemoryRegion iomem;
-
-    char *name;
-    uint64_t base;
-    uint32_t size;
-} PltfrmState;
+#include "hw/mmio/pltfrm.h"
 
 static uint64_t pltfrm_read(void *opaque, hwaddr offset, unsigned size)
 {
