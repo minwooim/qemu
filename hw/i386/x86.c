@@ -803,8 +803,18 @@ void x86_load_linux(X86MachineState *x86ms,
     const char *kernel_filename = machine->kernel_filename;
     const char *initrd_filename = machine->initrd_filename;
     const char *dtb_filename = machine->dtb;
-    const char *kernel_cmdline = machine->kernel_cmdline;
+    char *kernel_cmdline;
     SevKernelLoaderContext sev_load_ctx = {};
+
+    uint64_t pltfrm_base = object_property_get_uint(qdev_get_machine(),
+                                                    "pltfrm-base", NULL);
+
+    if (pltfrm_base) {
+        machine->kernel_cmdline = g_strdup_printf("%s pltfrm_base=0x%lx",
+                                                  machine->kernel_cmdline,
+                                                  pltfrm_base);
+    }
+    kernel_cmdline = machine->kernel_cmdline;
 
     /* Align to 16 bytes as a paranoia measure */
     cmdline_size = (strlen(kernel_cmdline) + 16) & ~15;

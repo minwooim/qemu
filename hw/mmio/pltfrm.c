@@ -4,6 +4,7 @@
 #include "hw/qdev-properties.h"
 #include "exec/address-spaces.h"
 #include "hw/mmio/pltfrm.h"
+#include "hw/i386/pc.h"
 
 static uint64_t pltfrm_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -34,10 +35,15 @@ static void pltfrm_realize(DeviceState *d, Error **errp)
 {
     PltfrmState *s = PLTFRM(d);
     SysBusDevice *sbd = SYS_BUS_DEVICE(d);
+    uint64_t pltfrm_base;
+
+    pltfrm_base = object_property_get_uint(qdev_get_machine(),
+                                           "pltfrm-base", NULL);
 
     memory_region_init_io(&s->iomem, OBJECT(s), &pltfrm_ops, s,
                           TYPE_PLTFRM, s->size);
-    memory_region_add_subregion(get_system_memory(), s->base, &s->iomem);
+    memory_region_add_subregion(get_system_memory(),
+                                pltfrm_base + s->base, &s->iomem);
     sysbus_init_mmio(sbd, &s->iomem);
 }
 
