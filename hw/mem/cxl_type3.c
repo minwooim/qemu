@@ -252,6 +252,13 @@ static uint32_t ct3d_config_read(PCIDevice *pci_dev, uint32_t addr, int size)
     CXLType3Dev *ct3d = CXL_TYPE3(pci_dev);
     uint32_t val;
 
+    if (ct3d->cfgreg.filename) {
+        if (!(addr == 0x4 || (addr >= 0x10 && addr < 0x28))) {
+            memcpy(&val, &ct3d->cfgreg.reg[addr], size);
+            return val;
+        }
+    }
+
     if (pcie_doe_read_config(&ct3d->doe_cdat, addr, size, &val)) {
         return val;
     }
@@ -643,6 +650,22 @@ static DOEProtocol doe_cdat_prot[] = {
     { }
 };
 
+static void ct3_read_cfgreg(CXLType3Dev *ct3d)
+{
+    int fd;
+
+    if (!ct3d->cfgreg.filename) {
+        return;
+    }
+
+    fd = open(ct3d->cfgreg.filename, O_RDONLY);
+    if (fd < 0) {
+        return;
+    }
+
+    read(fd, ct3d->cfgreg.reg, 4096);
+}
+
 static void ct3_realize(PCIDevice *pci_dev, Error **errp)
 {
     CXLType3Dev *ct3d = CXL_TYPE3(pci_dev);
@@ -652,6 +675,8 @@ static void ct3_realize(PCIDevice *pci_dev, Error **errp)
     uint8_t *pci_conf = pci_dev->config;
     unsigned short msix_num = 6;
     int i, rc;
+
+    ct3_read_cfgreg(ct3d);
 
     QTAILQ_INIT(&ct3d->error_list);
 
@@ -930,6 +955,7 @@ static Property ct3_props[] = {
                      HostMemoryBackend *),
     DEFINE_PROP_UINT64("sn", CXLType3Dev, sn, UI64_NULL),
     DEFINE_PROP_STRING("cdat", CXLType3Dev, cxl_cstate.cdat.filename),
+    DEFINE_PROP_STRING("cfgreg", CXLType3Dev, cfgreg.filename),
     DEFINE_PROP_END_OF_LIST(),
 };
 
