@@ -3819,9 +3819,22 @@ invalid:
     return status | NVME_DNR;
 }
 
+
+static void delay_cb(void *opaque)
+{
+    NvmeRequest *req  = opaque;
+
+    nvme_do_write(req->sq->ctrl, req, false, false);
+}
+
 static inline uint16_t nvme_write(NvmeCtrl *n, NvmeRequest *req)
 {
-    return nvme_do_write(n, req, false, false);
+    QEMUTimer *timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, delay_cb, req);
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL);
+
+    timer_mod(timer, now + 3000);
+
+    return NVME_NO_COMPLETE;
 }
 
 static inline uint16_t nvme_write_zeroes(NvmeCtrl *n, NvmeRequest *req)
