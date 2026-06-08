@@ -1461,7 +1461,12 @@ typedef struct QEMU_PACKED NvmeIdNs {
     uint8_t     vs[3712];
 } NvmeIdNs;
 
+#define NVME_ID_NS_NVM_ELBAF_STS(elbaf) ((elbaf) & 0x7f)
 #define NVME_ID_NS_NVM_ELBAF_PIF(elbaf) (((elbaf) >> 7) & 0x3)
+
+enum NvmeIdNsNvmPic {
+    NVME_ID_NS_NVM_PIC_STCRS         = 1 << 0,
+};
 
 typedef struct QEMU_PACKED NvmeIdNsNvm {
     uint64_t    lbstm;
@@ -1605,6 +1610,7 @@ enum NvmeIdNsNsfeat {
 
 enum NvmePIFormat {
     NVME_PI_GUARD_16                 = 0,
+    NVME_PI_GUARD_32                 = 1,
     NVME_PI_GUARD_64                 = 2,
 };
 
@@ -1614,6 +1620,12 @@ typedef union NvmeDifTuple {
         uint16_t apptag;
         uint32_t reftag;
     } g16;
+
+    struct {
+        uint32_t guard;
+        uint16_t apptag;
+        uint8_t  sr[10];
+    } g32;
 
     struct {
         uint64_t guard;

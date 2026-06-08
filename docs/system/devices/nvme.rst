@@ -301,9 +301,19 @@ The virtual namespace device supports DIF- and DIX-based protection information
 
 ``pif=UINT8`` (default: ``0``)
   By default, the namespace device uses 16 bit guard protection information
-  format (``pif=0``). Set to ``2`` to enable 64 bit guard protection
-  information format. This requires at least 16 bytes of metadata. Note that
-  ``pif=1`` (32 bit guards) is currently not supported.
+  format (``pif=0``). Set to ``1`` to enable 32 bit guard (CRC32C) protection
+  information format or ``2`` to enable 64 bit guard (CRC64) protection
+  information format. Both ``pif=1`` and ``pif=2`` require at least 16 bytes of
+  metadata.
+
+``sts=UINT8`` (default: ``0``)
+  Set the Storage Tag Size (in bits). The storage tag occupies the most
+  significant ``sts`` bits of the combined Storage Tag and Reference Tag field
+  of the protection information, leaving the remaining least significant bits
+  for the reference tag. The field is 32 bits wide for ``pif=0``, 80 bits wide
+  for ``pif=1`` and 48 bits wide for ``pif=2``; ``sts`` must be small enough to
+  leave at least one bit for the reference tag. Requires protection information
+  to be enabled (``pi``).
 
 Virtualization Enhancements and SR-IOV (Experimental Support)
 -------------------------------------------------------------

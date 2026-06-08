@@ -39,6 +39,7 @@ void nvme_ns_init_format(NvmeNamespace *ns)
     ns->lbaf = id_ns->lbaf[NVME_ID_NS_FLBAS_INDEX(id_ns->flbas)];
     ns->lbasz = 1 << ns->lbaf.ds;
     ns->pif = NVME_ID_NS_NVM_ELBAF_PIF(ns->id_ns_nvm.elbaf[index]);
+    ns->sts = NVME_ID_NS_NVM_ELBAF_STS(ns->id_ns_nvm.elbaf[index]);
 
     nlbas = ns->size / (ns->lbasz + ns->lbaf.ms);
 
@@ -114,6 +115,36 @@ static int nvme_ns_init(NvmeNamespace *ns, Error **errp)
         id_ns->dps |= NVME_ID_NS_DPS_FIRST_EIGHT;
     }
 
+    /*
+     * Advertise the Storage Tag via the Logical Block Storage Tag Mask and the
+     * Protection Information Capabilities when a non-zero Storage Tag Size is
+     * configured. The Storage Tag occupies the most significant 'sts' bits of
+     * the Storage Tag and Reference Tag field.
+     */
+    if (ns->params.pi && ns->params.sts) {
+        unsigned int str_bits = 0;
+        uint64_t field_mask, reftag_mask;
+
+        switch (ns->params.pif) {
+        case NVME_PI_GUARD_16:
+            str_bits = 32;
+            break;
+        case NVME_PI_GUARD_32:
+            str_bits = 80;
+            break;
+        case NVME_PI_GUARD_64:
+            str_bits = 48;
+            break;
+        }
+
+        field_mask = str_bits >= 64 ? ~0ULL : (1ULL << str_bits) - 1;
+        reftag_mask = (str_bits - ns->params.sts) >= 64 ?
+                      ~0ULL : (1ULL << (str_bits - ns->params.sts)) - 1;
+
+        id_ns_nvm->lbstm = cpu_to_le64(field_mask & ~reftag_mask);
+        id_ns_nvm->pic |= NVME_ID_NS_NVM_PIC_STCRS;
+    }
+
     static const NvmeLBAF defaults[16] = {
         [0] = { .ds =  9           },
         [1] = { .ds =  9, .ms =  8 },
@@ -131,7 +162,8 @@ static int nvme_ns_init(NvmeNamespace *ns, Error **errp)
 
     for (i = 0; i < ns->nlbaf; i++) {
         if (id_ns->lbaf[i].ms >= 16) {
-            id_ns_nvm->elbaf[i] = (ns->params.pif & 0x3) << 7;
+            id_ns_nvm->elbaf[i] = ((ns->params.pif & 0x3) << 7) |
+                                  (ns->params.sts & 0x7f);
         }
     }
 
@@ -149,7 +181,8 @@ static int nvme_ns_init(NvmeNamespace *ns, Error **errp)
     id_ns->lbaf[ns->nlbaf].ds = ds;
     id_ns->lbaf[ns->nlbaf].ms = ms;
     if (ms >= 16) {
-        id_ns_nvm->elbaf[ns->nlbaf] = (ns->params.pif & 0x3) << 7;
+        id_ns_nvm->elbaf[ns->nlbaf] = ((ns->params.pif & 0x3) << 7) |
+                                      (ns->params.sts & 0x7f);
     }
     ns->nlbaf++;
 
@@ -570,6 +603,7 @@ static int nvme_ns_check_constraints(NvmeNamespace *ns, Error **errp)
         case NVME_PI_GUARD_16:
             pi_size = 8;
             break;
+        case NVME_PI_GUARD_32:
         case NVME_PI_GUARD_64:
             pi_size = 16;
             break;
@@ -583,6 +617,38 @@ static int nvme_ns_check_constraints(NvmeNamespace *ns, Error **errp)
                        "enable protection information", pi_size);
             return -1;
         }
+
+        if (ns->params.sts) {
+            unsigned int str_bits;
+
+            switch (ns->params.pif) {
+            case NVME_PI_GUARD_16:
+                str_bits = 32;
+                break;
+            case NVME_PI_GUARD_32:
+                str_bits = 80;
+                break;
+            case NVME_PI_GUARD_64:
+            default:
+                str_bits = 48;
+                break;
+            }
+
+            /*
+             * At least one bit must remain for the Reference Tag; the Storage
+             * Tag may not consume the entire Storage Tag and Reference Tag
+             * field.
+             */
+            if (ns->params.sts >= str_bits) {
+                error_setg(errp, "'sts' must be less than %u for the "
+                           "configured protection information format",
+                           str_bits);
+                return -1;
+            }
+        }
+    } else if (ns->params.sts) {
+        error_setg(errp, "'sts' requires protection information to be enabled");
+        return -1;
     }
 
     if (ns->params.nsid > NVME_MAX_NAMESPACES) {
@@ -899,6 +965,7 @@ static const Property nvme_ns_props[] = {
     DEFINE_PROP_UINT8("pi", NvmeNamespace, params.pi, 0),
     DEFINE_PROP_UINT8("pil", NvmeNamespace, params.pil, 0),
     DEFINE_PROP_UINT8("pif", NvmeNamespace, params.pif, 0),
+    DEFINE_PROP_UINT8("sts", NvmeNamespace, params.sts, 0),
     DEFINE_PROP_UINT16("mssrl", NvmeNamespace, params.mssrl, 128),
     DEFINE_PROP_UINT32("mcl", NvmeNamespace, params.mcl, 128),
     DEFINE_PROP_UINT8("msrc", NvmeNamespace, params.msrc, 127),

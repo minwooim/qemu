@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/crc32c.h"
 #include "qapi/error.h"
 #include "system/block-backend.h"
 
@@ -16,13 +17,46 @@
 #include "dif.h"
 #include "trace.h"
 
+/*
+ * The variable Storage Tag and Reference Tag field of a protection information
+ * tuple spans 32 bits for the 16b guard format, 80 bits for the 32b guard
+ * format and 48 bits for the 64b guard format. The most significant 'sts' bits
+ * are used for the Storage Tag, the remaining least significant bits hold the
+ * Reference Tag.
+ */
+static inline uint8_t nvme_pi_str_bits(NvmeNamespace *ns)
+{
+    switch (ns->pif) {
+    case NVME_PI_GUARD_16:
+        return 32;
+    case NVME_PI_GUARD_32:
+        return 80;
+    case NVME_PI_GUARD_64:
+        return 48;
+    }
+
+    abort();
+}
+
+/* mask covering the Reference Tag portion of the Storage/Reference Tag field */
+static inline uint64_t nvme_pi_reftag_mask(NvmeNamespace *ns)
+{
+    uint8_t bits = nvme_pi_str_bits(ns) - ns->sts;
+
+    if (bits >= 64) {
+        return ~0ULL;
+    }
+
+    return (1ULL << bits) - 1;
+}
+
 uint16_t nvme_check_prinfo(NvmeNamespace *ns, uint8_t prinfo, uint64_t slba,
                            uint64_t reftag)
 {
-    uint64_t mask = ns->pif ? 0xffffffffffff : 0xffffffff;
+    uint64_t mask = nvme_pi_reftag_mask(ns);
 
     if ((NVME_ID_NS_DPS_TYPE(ns->id_ns.dps) == NVME_ID_NS_DPS_TYPE_1) &&
-        (prinfo & NVME_PRINFO_PRCHK_REF) && (slba & mask) != reftag) {
+        (prinfo & NVME_PRINFO_PRCHK_REF) && (slba & mask) != (reftag & mask)) {
         return NVME_INVALID_PROT_INFO | NVME_DNR;
     }
 
@@ -134,6 +168,55 @@ static void nvme_dif_pract_generate_dif_crc64(NvmeNamespace *ns, uint8_t *buf,
     }
 }
 
+static void nvme_dif_pract_generate_dif_crc32(NvmeNamespace *ns, uint8_t *buf,
+                                              size_t len, uint8_t *mbuf,
+                                              size_t mlen, uint16_t apptag,
+                                              uint64_t *reftag)
+{
+    uint8_t *end = buf + len;
+    int16_t pil = 0;
+
+    if (!(ns->id_ns.dps & NVME_ID_NS_DPS_FIRST_EIGHT)) {
+        pil = ns->lbaf.ms - 16;
+    }
+
+    trace_pci_nvme_dif_pract_generate_dif_crc32(len, ns->lbasz,
+                                                ns->lbasz + pil, apptag,
+                                                *reftag);
+
+    for (; buf < end; buf += ns->lbasz, mbuf += ns->lbaf.ms) {
+        NvmeDifTuple *dif = (NvmeDifTuple *)(mbuf + pil);
+        uint32_t crc = crc32c(~0U, buf, ns->lbasz);
+
+        if (pil) {
+            crc = crc32c(crc ^ 0xffffffff, mbuf, pil);
+        }
+
+        dif->g32.guard = cpu_to_be32(crc);
+        dif->g32.apptag = cpu_to_be16(apptag);
+
+        /*
+         * The Storage Tag and Reference Tag field is 80 bits wide for the 32b
+         * guard format, but the host-provided tag is tracked using 64 bits, so
+         * the most significant 16 bits are always zero.
+         */
+        dif->g32.sr[0] = 0;
+        dif->g32.sr[1] = 0;
+        dif->g32.sr[2] = *reftag >> 56;
+        dif->g32.sr[3] = *reftag >> 48;
+        dif->g32.sr[4] = *reftag >> 40;
+        dif->g32.sr[5] = *reftag >> 32;
+        dif->g32.sr[6] = *reftag >> 24;
+        dif->g32.sr[7] = *reftag >> 16;
+        dif->g32.sr[8] = *reftag >> 8;
+        dif->g32.sr[9] = *reftag;
+
+        if (NVME_ID_NS_DPS_TYPE(ns->id_ns.dps) != NVME_ID_NS_DPS_TYPE_3) {
+            (*reftag)++;
+        }
+    }
+}
+
 void nvme_dif_pract_generate_dif(NvmeNamespace *ns, uint8_t *buf, size_t len,
                                  uint8_t *mbuf, size_t mlen, uint16_t apptag,
                                  uint64_t *reftag)
@@ -141,6 +224,9 @@ void nvme_dif_pract_generate_dif(NvmeNamespace *ns, uint8_t *buf, size_t len,
     switch (ns->pif) {
     case NVME_PI_GUARD_16:
         return nvme_dif_pract_generate_dif_crc16(ns, buf, len, mbuf, mlen,
+                                                 apptag, reftag);
+    case NVME_PI_GUARD_32:
+        return nvme_dif_pract_generate_dif_crc32(ns, buf, len, mbuf, mlen,
                                                  apptag, reftag);
     case NVME_PI_GUARD_64:
         return nvme_dif_pract_generate_dif_crc64(ns, buf, len, mbuf, mlen,
@@ -155,9 +241,12 @@ static uint16_t nvme_dif_prchk_crc16(NvmeNamespace *ns, NvmeDifTuple *dif,
                                      uint8_t prinfo, uint16_t apptag,
                                      uint16_t appmask, uint64_t reftag)
 {
+    uint64_t reftag_mask = nvme_pi_reftag_mask(ns);
+    uint64_t r = be32_to_cpu(dif->g16.reftag);
+
     switch (NVME_ID_NS_DPS_TYPE(ns->id_ns.dps)) {
     case NVME_ID_NS_DPS_TYPE_3:
-        if (be32_to_cpu(dif->g16.reftag) != 0xffffffff) {
+        if ((r & reftag_mask) != reftag_mask) {
             break;
         }
 
@@ -201,7 +290,77 @@ static uint16_t nvme_dif_prchk_crc16(NvmeNamespace *ns, NvmeDifTuple *dif,
         trace_pci_nvme_dif_prchk_reftag_crc16(be32_to_cpu(dif->g16.reftag),
                                               reftag);
 
-        if (be32_to_cpu(dif->g16.reftag) != reftag) {
+        if ((r & reftag_mask) != (reftag & reftag_mask)) {
+            return NVME_E2E_REF_ERROR;
+        }
+    }
+
+    return NVME_SUCCESS;
+}
+
+static uint16_t nvme_dif_prchk_crc32(NvmeNamespace *ns, NvmeDifTuple *dif,
+                                     uint8_t *buf, uint8_t *mbuf, size_t pil,
+                                     uint8_t prinfo, uint16_t apptag,
+                                     uint16_t appmask, uint64_t reftag)
+{
+    uint64_t reftag_mask = nvme_pi_reftag_mask(ns);
+    uint64_t r = 0;
+
+    r |= (uint64_t)dif->g32.sr[2] << 56;
+    r |= (uint64_t)dif->g32.sr[3] << 48;
+    r |= (uint64_t)dif->g32.sr[4] << 40;
+    r |= (uint64_t)dif->g32.sr[5] << 32;
+    r |= (uint64_t)dif->g32.sr[6] << 24;
+    r |= (uint64_t)dif->g32.sr[7] << 16;
+    r |= (uint64_t)dif->g32.sr[8] << 8;
+    r |= (uint64_t)dif->g32.sr[9];
+
+    switch (NVME_ID_NS_DPS_TYPE(ns->id_ns.dps)) {
+    case NVME_ID_NS_DPS_TYPE_3:
+        if ((r & reftag_mask) != reftag_mask) {
+            break;
+        }
+
+        /* fallthrough */
+    case NVME_ID_NS_DPS_TYPE_1:
+    case NVME_ID_NS_DPS_TYPE_2:
+        if (be16_to_cpu(dif->g32.apptag) != 0xffff) {
+            break;
+        }
+
+        trace_pci_nvme_dif_prchk_disabled_crc32(be16_to_cpu(dif->g32.apptag),
+                                                r);
+
+        return NVME_SUCCESS;
+    }
+
+    if (prinfo & NVME_PRINFO_PRCHK_GUARD) {
+        uint32_t crc = crc32c(~0U, buf, ns->lbasz);
+
+        if (pil) {
+            crc = crc32c(crc ^ 0xffffffff, mbuf, pil);
+        }
+
+        trace_pci_nvme_dif_prchk_guard_crc32(be32_to_cpu(dif->g32.guard), crc);
+
+        if (be32_to_cpu(dif->g32.guard) != crc) {
+            return NVME_E2E_GUARD_ERROR;
+        }
+    }
+
+    if (prinfo & NVME_PRINFO_PRCHK_APP) {
+        trace_pci_nvme_dif_prchk_apptag(be16_to_cpu(dif->g32.apptag), apptag,
+                                        appmask);
+
+        if ((be16_to_cpu(dif->g32.apptag) & appmask) != (apptag & appmask)) {
+            return NVME_E2E_APP_ERROR;
+        }
+    }
+
+    if (prinfo & NVME_PRINFO_PRCHK_REF) {
+        trace_pci_nvme_dif_prchk_reftag_crc32(r, reftag);
+
+        if ((r & reftag_mask) != (reftag & reftag_mask)) {
             return NVME_E2E_REF_ERROR;
         }
     }
@@ -214,6 +373,7 @@ static uint16_t nvme_dif_prchk_crc64(NvmeNamespace *ns, NvmeDifTuple *dif,
                                      uint8_t prinfo, uint16_t apptag,
                                      uint16_t appmask, uint64_t reftag)
 {
+    uint64_t reftag_mask = nvme_pi_reftag_mask(ns);
     uint64_t r = 0;
 
     r |= (uint64_t)dif->g64.sr[0] << 40;
@@ -225,7 +385,7 @@ static uint16_t nvme_dif_prchk_crc64(NvmeNamespace *ns, NvmeDifTuple *dif,
 
     switch (NVME_ID_NS_DPS_TYPE(ns->id_ns.dps)) {
     case NVME_ID_NS_DPS_TYPE_3:
-        if (r != 0xffffffffffff) {
+        if ((r & reftag_mask) != reftag_mask) {
             break;
         }
 
@@ -268,7 +428,7 @@ static uint16_t nvme_dif_prchk_crc64(NvmeNamespace *ns, NvmeDifTuple *dif,
     if (prinfo & NVME_PRINFO_PRCHK_REF) {
         trace_pci_nvme_dif_prchk_reftag_crc64(r, reftag);
 
-        if (r != reftag) {
+        if ((r & reftag_mask) != (reftag & reftag_mask)) {
             return NVME_E2E_REF_ERROR;
         }
     }
@@ -284,6 +444,9 @@ static uint16_t nvme_dif_prchk(NvmeNamespace *ns, NvmeDifTuple *dif,
     switch (ns->pif) {
     case NVME_PI_GUARD_16:
         return nvme_dif_prchk_crc16(ns, dif, buf, mbuf, pil, prinfo, apptag,
+                                    appmask, reftag);
+    case NVME_PI_GUARD_32:
+        return nvme_dif_prchk_crc32(ns, dif, buf, mbuf, pil, prinfo, apptag,
                                     appmask, reftag);
     case NVME_PI_GUARD_64:
         return nvme_dif_prchk_crc64(ns, dif, buf, mbuf, pil, prinfo, apptag,
@@ -574,6 +737,7 @@ uint16_t nvme_dif_rw(NvmeCtrl *n, NvmeRequest *req)
         if (pract) {
             uint8_t *mbuf, *end;
             int16_t pil = ns->lbaf.ms - nvme_pi_tuple_size(ns);
+            uint32_t crc32_zeroes = 0;
 
             flags = 0;
 
@@ -589,6 +753,21 @@ uint16_t nvme_dif_rw(NvmeCtrl *n, NvmeRequest *req)
                 pil = 0;
             }
 
+            /*
+             * The 32b and 64b guards are not 0x0 for a zeroed logical block;
+             * precompute the 32b guard once since the deallocated metadata is
+             * all zeroes and identical for every logical block.
+             */
+            if (ns->pif == NVME_PI_GUARD_32) {
+                g_autofree uint8_t *zeroes = g_malloc0(ns->lbasz);
+
+                crc32_zeroes = crc32c(~0U, zeroes, ns->lbasz);
+                if (pil) {
+                    crc32_zeroes = crc32c(crc32_zeroes ^ 0xffffffff,
+                                          ctx->mdata.bounce, pil);
+                }
+            }
+
             for (; mbuf < end; mbuf += ns->lbaf.ms) {
                 NvmeDifTuple *dif = (NvmeDifTuple *)(mbuf + pil);
 
@@ -596,6 +775,23 @@ uint16_t nvme_dif_rw(NvmeCtrl *n, NvmeRequest *req)
                 case NVME_PI_GUARD_16:
                     dif->g16.apptag = cpu_to_be16(apptag);
                     dif->g16.reftag = cpu_to_be32(reftag);
+
+                    break;
+
+                case NVME_PI_GUARD_32:
+                    dif->g32.guard = cpu_to_be32(crc32_zeroes);
+                    dif->g32.apptag = cpu_to_be16(apptag);
+
+                    dif->g32.sr[0] = 0;
+                    dif->g32.sr[1] = 0;
+                    dif->g32.sr[2] = reftag >> 56;
+                    dif->g32.sr[3] = reftag >> 48;
+                    dif->g32.sr[4] = reftag >> 40;
+                    dif->g32.sr[5] = reftag >> 32;
+                    dif->g32.sr[6] = reftag >> 24;
+                    dif->g32.sr[7] = reftag >> 16;
+                    dif->g32.sr[8] = reftag >> 8;
+                    dif->g32.sr[9] = reftag;
 
                     break;
 
