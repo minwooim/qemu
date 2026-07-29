@@ -16,6 +16,8 @@
 #include "libqtest-single.h"
 #include "libqos/qgraph.h"
 #include "libqos/pci.h"
+#include "libqos/pci-pc.h"
+#include "libqos/malloc-pc.h"
 #include "block/nvme.h"
 
 typedef struct QNvme QNvme;
@@ -559,6 +561,496 @@ static void test_migrate(void *obj, void *data, QGuestAllocator *alloc)
     g_string_free(dest_cmdline, true);
 }
 
+/*
+ * Park an Async Event Request (it never completes on its own) and then
+ * submit an Identify command reusing the same CID while the AER is still
+ * outstanding on the admin SQ. The Identify should be rejected immediately
+ * with Command Identifier Conflict instead of being dispatched.
+ */
+static void test_cid_conflict(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QNvme *nvme = obj;
+    QPCIDevice *pdev = &nvme->dev;
+    nvme_ctrl ctrl_s = { 0 };
+    nvme_ctrl *ctrl = &ctrl_s;
+    const uint16_t cid = 777;
+    uint64_t phys_identify;
+    NvmeCqe cqe;
+
+    if (qpci_check_buggy_msi(pdev)) {
+        return;
+    }
+
+    qpci_device_enable(pdev);
+
+    ctrl->alloc = alloc;
+    ctrl->pdev = pdev;
+    ctrl->bar = qpci_iomap(ctrl->pdev, 0, NULL);
+
+    test_migrate_setup_nvme_ctrl(ctrl);
+
+    g_assert(nvme_get_next_sqe(&ctrl->admin_sq, NVME_ADM_CMD_ASYNC_EV_REQ,
+                               cid, 0));
+    nvme_commit_sqe(&ctrl->admin_sq);
+
+    phys_identify = nvme_admin_identify_ctrl(ctrl, cid, true /* no_wait */);
+
+    cqe = nvme_wait(&ctrl->admin_sq);
+    g_assert_cmpint(le16_to_cpu(cqe.cid), ==, cid);
+    g_assert_cmpint(le16_to_cpu(cqe.status) >> 1, ==,
+                    (NVME_CID_CONFLICT | NVME_DNR));
+
+    guest_free(ctrl->alloc, phys_identify);
+    qpci_iounmap(ctrl->pdev, ctrl->bar);
+}
+
+/*
+ * Same idea as test_cid_conflict(), but the earlier command is a real async
+ * op (Format NVM) that completes on its own instead of being parked forever
+ * like an AER. Both the original command and the rejected duplicate should
+ * eventually produce a CQE.
+ */
+static void test_cid_conflict_both_complete(void *obj, void *data,
+                                            QGuestAllocator *alloc)
+{
+    QNvme *nvme = obj;
+    QPCIDevice *pdev = &nvme->dev;
+    nvme_ctrl ctrl_s = { 0 };
+    nvme_ctrl *ctrl = &ctrl_s;
+    const uint16_t cid = 555;
+    uint64_t phys_cmd, phys_cmd2, phys_identify;
+    NvmeCqe cqe1, cqe2;
+    NvmeCqe *cqes[2];
+    bool saw_conflict = false, saw_success = false;
+    int i;
+
+    if (qpci_check_buggy_msi(pdev)) {
+        return;
+    }
+
+    qpci_device_enable(pdev);
+
+    ctrl->alloc = alloc;
+    ctrl->pdev = pdev;
+    ctrl->bar = qpci_iomap(ctrl->pdev, 0, NULL);
+
+    test_migrate_setup_nvme_ctrl(ctrl);
+
+    phys_identify = guest_alloc(ctrl->alloc, sizeof(NvmeIdCtrl));
+    g_assert(phys_identify);
+
+    /* Format NVM on nsid=1 runs async via blk_aio_*, stays outstanding. */
+    phys_cmd = nvme_get_next_sqe(&ctrl->admin_sq, NVME_ADM_CMD_FORMAT_NVM,
+                                 cid, 0);
+    g_assert(phys_cmd);
+
+    #define GUEST_MEM_WRITE(fn, phys_addr, val) \
+        fn(ctrl->pdev->bus->qts, phys_addr, (val))
+    GUEST_MEM_WRITE(qtest_writel,
+                    PHYS_ADDR_OF_FIELD(NvmeCmd, phys_cmd, nsid), 1);
+    GUEST_MEM_WRITE(qtest_writel,
+                    PHYS_ADDR_OF_FIELD(NvmeCmd, phys_cmd, cdw10), 0);
+
+    /*
+     * Advance the local tail (but don't ring the doorbell yet) so the
+     * second SQE lands in the next slot instead of overwriting this one.
+     */
+    ctrl->admin_sq.tail =
+        (ctrl->admin_sq.tail + 1) % ctrl->admin_sq.common.size;
+
+    /* Reuse the same CID while the format is still (about to be) in flight. */
+    phys_cmd2 = nvme_get_next_sqe(&ctrl->admin_sq, NVME_ADM_CMD_IDENTIFY,
+                                  cid, phys_identify);
+    g_assert(phys_cmd2);
+    GUEST_MEM_WRITE(qtest_writel,
+                    PHYS_ADDR_OF_FIELD(NvmeCmd, phys_cmd2, nsid), 0);
+    GUEST_MEM_WRITE(qtest_writel,
+                    PHYS_ADDR_OF_FIELD(NvmeIdentify, phys_cmd2, cns),
+                    NVME_ID_CNS_CTRL);
+    #undef GUEST_MEM_WRITE
+
+    /*
+     * Ring the doorbell once with both SQEs already visible, so
+     * nvme_process_sq() pulls and dispatches them in the same pass: the
+     * Format is still on sq->out_req_list (async, not yet completed) when
+     * the Identify with the same CID is checked for a conflict.
+     */
+    nvme_commit_sqe(&ctrl->admin_sq);
+
+    cqe1 = nvme_wait(&ctrl->admin_sq);
+    cqe2 = nvme_wait(&ctrl->admin_sq);
+
+    g_assert_cmpint(le16_to_cpu(cqe1.cid), ==, cid);
+    g_assert_cmpint(le16_to_cpu(cqe2.cid), ==, cid);
+
+    cqes[0] = &cqe1;
+    cqes[1] = &cqe2;
+    for (i = 0; i < 2; i++) {
+        uint16_t status = le16_to_cpu(cqes[i]->status) >> 1;
+
+        g_test_message("cqe[%d] status=0x%04x", i, status);
+
+        if (status == (NVME_CID_CONFLICT | NVME_DNR)) {
+            saw_conflict = true;
+        } else if (status == NVME_SUCCESS) {
+            saw_success = true;
+        }
+    }
+
+    g_assert(saw_conflict);
+    g_assert(saw_success);
+
+    guest_free(ctrl->alloc, phys_identify);
+    qpci_iounmap(ctrl->pdev, ctrl->bar);
+}
+
+/*
+ * Same as test_cid_conflict_both_complete(), but on a real I/O queue instead
+ * of the admin queue: two Read commands with the same CID, batched into one
+ * doorbell ring so the first is still on sq->out_req_list (async blk_aio_*)
+ * when the second is checked for a conflict.
+ */
+static void test_io_cid_conflict(void *obj, void *data, QGuestAllocator *alloc)
+{
+    QNvme *nvme = obj;
+    QPCIDevice *pdev = &nvme->dev;
+    nvme_ctrl ctrl_s = { 0 };
+    nvme_ctrl *ctrl = &ctrl_s;
+    nvme_cq io_cq;
+    nvme_sq io_sq;
+    const uint16_t cid = 999;
+    uint64_t phys_cq, phys_sq, phys_buf1, phys_buf2;
+    uint64_t phys_cmd, phys_cmd2;
+    NvmeCqe cqe1, cqe2;
+    NvmeCqe *cqes[2];
+    bool saw_conflict = false, saw_success = false;
+    int i;
+
+    if (qpci_check_buggy_msi(pdev)) {
+        return;
+    }
+
+    qpci_device_enable(pdev);
+
+    ctrl->alloc = alloc;
+    ctrl->pdev = pdev;
+    ctrl->bar = qpci_iomap(ctrl->pdev, 0, NULL);
+
+    test_migrate_setup_nvme_ctrl(ctrl);
+
+    /*
+     * Re-enable with IOSQES/IOCQES set: Create I/O SQ/CQ require the
+     * standard 64B/16B entry sizes to be configured first, which the
+     * shared admin-only setup above doesn't need to bother with.
+     */
+    qpci_io_writel(ctrl->pdev, ctrl->bar, NVME_REG_CC, 0);
+    nvme_wait_ready(ctrl, 0);
+    {
+        uint32_t cc = 0;
+        NVME_SET_CC_IOSQES(cc, 6);
+        NVME_SET_CC_IOCQES(cc, 4);
+        NVME_SET_CC_EN(cc, 1);
+        qpci_io_writel(ctrl->pdev, ctrl->bar, NVME_REG_CC, cc);
+    }
+    nvme_wait_ready(ctrl, 1);
+
+    #define GUEST_MEM_WRITE(fn, phys_addr, val) \
+        fn(ctrl->pdev->bus->qts, phys_addr, (val))
+
+    /* Create I/O CQ 1 (no interrupts needed, we poll memory directly). */
+    phys_cq = guest_alloc(alloc, sizeof(NvmeCqe) * 4);
+    g_assert(phys_cq);
+    phys_cmd = nvme_get_next_sqe(&ctrl->admin_sq, NVME_ADM_CMD_CREATE_CQ,
+                                 1, phys_cq);
+    g_assert(phys_cmd);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateCq, phys_cmd, cqid), 1);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateCq, phys_cmd, qsize), 3);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateCq, phys_cmd, cq_flags),
+                    NVME_CQ_PC);
+    nvme_commit_sqe(&ctrl->admin_sq);
+    {
+        NvmeCqe create_cqe = nvme_wait(&ctrl->admin_sq);
+        g_test_message("create cq status=0x%04x",
+                       le16_to_cpu(create_cqe.status) >> 1);
+        g_assert(nvme_is_cqe_success(&create_cqe));
+    }
+
+    /* Create I/O SQ 1 tied to CQ 1. */
+    phys_sq = guest_alloc(alloc, sizeof(NvmeCmd) * 4);
+    g_assert(phys_sq);
+    phys_cmd = nvme_get_next_sqe(&ctrl->admin_sq, NVME_ADM_CMD_CREATE_SQ,
+                                 2, phys_sq);
+    g_assert(phys_cmd);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateSq, phys_cmd, sqid), 1);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateSq, phys_cmd, qsize), 3);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateSq, phys_cmd, sq_flags),
+                    NVME_SQ_PC);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateSq, phys_cmd, cqid), 1);
+    nvme_commit_sqe(&ctrl->admin_sq);
+    {
+        NvmeCqe create_cqe = nvme_wait(&ctrl->admin_sq);
+        g_assert(nvme_is_cqe_success(&create_cqe));
+    }
+
+    nvme_init_queue_common(ctrl, &io_cq.common, 3, 4);
+    io_cq.phys_cqe = phys_cq;
+    io_cq.head = 0;
+    io_cq.phase = 1;
+
+    nvme_init_queue_common(ctrl, &io_sq.common, 2, 4);
+    io_sq.phys_sqe = phys_sq;
+    io_sq.cq = &io_cq;
+    io_sq.head = 0;
+    io_sq.tail = 0;
+
+    phys_buf1 = guest_alloc(alloc, 4096);
+    phys_buf2 = guest_alloc(alloc, 4096);
+    g_assert(phys_buf1 && phys_buf2);
+
+    /* Read #1 on nsid=1, cid X: real async blk_aio_preadv, stays outstanding. */
+    phys_cmd = nvme_get_next_sqe(&io_sq, NVME_CMD_READ, cid, phys_buf1);
+    g_assert(phys_cmd);
+    GUEST_MEM_WRITE(qtest_writel,
+                    PHYS_ADDR_OF_FIELD(NvmeRwCmd, phys_cmd, nsid), 1);
+    GUEST_MEM_WRITE(qtest_writeq,
+                    PHYS_ADDR_OF_FIELD(NvmeRwCmd, phys_cmd, slba), 0);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeRwCmd, phys_cmd, nlb), 0);
+
+    /* Advance the local tail without ringing the doorbell yet. */
+    io_sq.tail = (io_sq.tail + 1) % io_sq.common.size;
+
+    /* Read #2 on nsid=1, same cid: reused while #1 is (about to be) in flight. */
+    phys_cmd2 = nvme_get_next_sqe(&io_sq, NVME_CMD_READ, cid, phys_buf2);
+    g_assert(phys_cmd2);
+    GUEST_MEM_WRITE(qtest_writel,
+                    PHYS_ADDR_OF_FIELD(NvmeRwCmd, phys_cmd2, nsid), 1);
+    GUEST_MEM_WRITE(qtest_writeq,
+                    PHYS_ADDR_OF_FIELD(NvmeRwCmd, phys_cmd2, slba), 0);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeRwCmd, phys_cmd2, nlb), 0);
+
+    #undef GUEST_MEM_WRITE
+
+    /* Ring the doorbell once with both SQEs visible. */
+    nvme_commit_sqe(&io_sq);
+
+    cqe1 = nvme_wait(&io_sq);
+    cqe2 = nvme_wait(&io_sq);
+
+    g_assert_cmpint(le16_to_cpu(cqe1.cid), ==, cid);
+    g_assert_cmpint(le16_to_cpu(cqe2.cid), ==, cid);
+
+    cqes[0] = &cqe1;
+    cqes[1] = &cqe2;
+    for (i = 0; i < 2; i++) {
+        uint16_t status = le16_to_cpu(cqes[i]->status) >> 1;
+
+        g_test_message("io cqe[%d] status=0x%04x", i, status);
+
+        if (status == (NVME_CID_CONFLICT | NVME_DNR)) {
+            saw_conflict = true;
+        } else if (status == NVME_SUCCESS) {
+            saw_success = true;
+        }
+    }
+
+    g_assert(saw_conflict);
+    g_assert(saw_success);
+
+    qpci_iounmap(ctrl->pdev, ctrl->bar);
+}
+
+/*
+ * mdts=10 (2^10 pages) is the largest value nvme_check_constraints() allows
+ * with the default 4 KiB memory page size (see the IOV_MAX check in
+ * hw/nvme/ctrl.c), i.e. a 4 MiB maximum data transfer size. This writes a
+ * full 4 MiB, page-aligned buffer in one command, reads it back in a
+ * second command, and checks the bytes round-trip correctly, exercising the
+ * two-level chained PRP list a transfer this size requires.
+ */
+#define NVME_MDTS_TEST_LBA_SIZE 4096
+#define NVME_MDTS_TEST_NLBA     1024
+#define NVME_MDTS_TEST_LEN      (NVME_MDTS_TEST_NLBA * NVME_MDTS_TEST_LBA_SIZE)
+
+/*
+ * PRP1 carries page 0 of data_buf directly; this fills a chained PRP list
+ * (list1 -> list2) covering the remaining pages [1, NVME_MDTS_TEST_NLBA) and
+ * returns the PRP2 pointer (list1) to put in the command.
+ */
+static uint64_t nvme_build_mdts_test_prp_list(QTestState *qts,
+                                              QGuestAllocator *alloc,
+                                              uint64_t data_buf)
+{
+    uint64_t list1 = guest_alloc(alloc, NVME_MDTS_TEST_LBA_SIZE);
+    uint64_t list2 = guest_alloc(alloc, NVME_MDTS_TEST_LBA_SIZE);
+    int i;
+
+    for (i = 0; i < 511; i++) {
+        qtest_writeq(qts, list1 + i * 8,
+                    data_buf + (1 + i) * NVME_MDTS_TEST_LBA_SIZE);
+    }
+    qtest_writeq(qts, list1 + 511 * 8, list2);
+
+    for (i = 0; i < 512; i++) {
+        qtest_writeq(qts, list2 + i * 8,
+                    data_buf + (512 + i) * NVME_MDTS_TEST_LBA_SIZE);
+    }
+
+    return list1;
+}
+
+static void nvme_mdts_test_rw(QTestState *qts, nvme_sq *sq, uint8_t opcode,
+                              uint16_t cid, uint64_t data_buf)
+{
+    QGuestAllocator *alloc = sq->common.ctrl->alloc;
+    uint64_t prp2 = nvme_build_mdts_test_prp_list(qts, alloc, data_buf);
+    uint64_t phys_cmd = nvme_get_next_sqe(sq, opcode, cid, data_buf);
+    NvmeCqe cqe;
+
+    #define GUEST_MEM_WRITE(fn, phys_addr, val) fn(qts, phys_addr, (val))
+    GUEST_MEM_WRITE(qtest_writel,
+                    PHYS_ADDR_OF_FIELD(NvmeRwCmd, phys_cmd, nsid), 1);
+    GUEST_MEM_WRITE(qtest_writeq,
+                    PHYS_ADDR_OF_FIELD(NvmeRwCmd, phys_cmd, dptr.prp2), prp2);
+    GUEST_MEM_WRITE(qtest_writeq,
+                    PHYS_ADDR_OF_FIELD(NvmeRwCmd, phys_cmd, slba), 0);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeRwCmd, phys_cmd, nlb),
+                    NVME_MDTS_TEST_NLBA - 1);
+    #undef GUEST_MEM_WRITE
+
+    nvme_commit_sqe(sq);
+    cqe = nvme_wait(sq);
+    g_assert(nvme_is_cqe_success(&cqe));
+}
+
+static void test_mdts_4m_rw_verify(void)
+{
+    g_autofree gchar *img_path = NULL;
+    GError *err = NULL;
+    int fd;
+    QTestState *qts;
+    QGuestAllocator alloc;
+    QPCIBus *bus;
+    nvme_ctrl ctrl_s = { 0 };
+    nvme_ctrl *ctrl = &ctrl_s;
+    nvme_cq io_cq;
+    nvme_sq io_sq;
+    uint64_t phys_cq, phys_sq, phys_cmd, wbuf_phys, rbuf_phys;
+    g_autofree uint32_t *wbuf = g_new(uint32_t, NVME_MDTS_TEST_LEN / 4);
+    g_autofree uint32_t *rbuf = g_new0(uint32_t, NVME_MDTS_TEST_LEN / 4);
+    NvmeCqe cqe;
+    uint32_t i;
+
+    fd = g_file_open_tmp("qtest-nvme-mdts.XXXXXX", &img_path, &err);
+    g_assert_no_error(err);
+    g_assert_cmpint(ftruncate(fd, NVME_MDTS_TEST_LEN), ==, 0);
+    close(fd);
+
+    qts = qtest_initf(
+        "-machine pc -nodefaults "
+        "-drive if=none,id=drv0,file=%s,format=raw "
+        "-device nvme,drive=drv0,addr=04.0,serial=mdts-verify,mdts=10,"
+        "logical_block_size=4096,physical_block_size=4096",
+        img_path);
+
+    pc_alloc_init(&alloc, qts, ALLOC_NO_FLAGS);
+    bus = qpci_new_pc(qts, &alloc);
+
+    ctrl->alloc = &alloc;
+    ctrl->pdev = qpci_device_find(bus, QPCI_DEVFN(4, 0));
+    g_assert(ctrl->pdev);
+    qpci_device_enable(ctrl->pdev);
+    ctrl->bar = qpci_iomap(ctrl->pdev, 0, NULL);
+
+    test_migrate_setup_nvme_ctrl(ctrl);
+
+    /* re-enable with IOSQES/IOCQES set, needed to create I/O queues */
+    qpci_io_writel(ctrl->pdev, ctrl->bar, NVME_REG_CC, 0);
+    nvme_wait_ready(ctrl, 0);
+    {
+        uint32_t cc = 0;
+        NVME_SET_CC_IOSQES(cc, 6);
+        NVME_SET_CC_IOCQES(cc, 4);
+        NVME_SET_CC_EN(cc, 1);
+        qpci_io_writel(ctrl->pdev, ctrl->bar, NVME_REG_CC, cc);
+    }
+    nvme_wait_ready(ctrl, 1);
+
+    phys_cq = guest_alloc(ctrl->alloc, sizeof(NvmeCqe) * 4);
+    phys_cmd = nvme_get_next_sqe(&ctrl->admin_sq, NVME_ADM_CMD_CREATE_CQ,
+                                 1, phys_cq);
+    #define GUEST_MEM_WRITE(fn, phys_addr, val) fn(qts, phys_addr, (val))
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateCq, phys_cmd, cqid), 1);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateCq, phys_cmd, qsize), 3);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateCq, phys_cmd, cq_flags),
+                    NVME_CQ_PC);
+    nvme_commit_sqe(&ctrl->admin_sq);
+    cqe = nvme_wait(&ctrl->admin_sq);
+    g_assert(nvme_is_cqe_success(&cqe));
+
+    phys_sq = guest_alloc(ctrl->alloc, sizeof(NvmeCmd) * 4);
+    phys_cmd = nvme_get_next_sqe(&ctrl->admin_sq, NVME_ADM_CMD_CREATE_SQ,
+                                 2, phys_sq);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateSq, phys_cmd, sqid), 1);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateSq, phys_cmd, qsize), 3);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateSq, phys_cmd, sq_flags),
+                    NVME_SQ_PC);
+    GUEST_MEM_WRITE(qtest_writew,
+                    PHYS_ADDR_OF_FIELD(NvmeCreateSq, phys_cmd, cqid), 1);
+    #undef GUEST_MEM_WRITE
+    nvme_commit_sqe(&ctrl->admin_sq);
+    cqe = nvme_wait(&ctrl->admin_sq);
+    g_assert(nvme_is_cqe_success(&cqe));
+
+    nvme_init_queue_common(ctrl, &io_cq.common, 3, 4);
+    io_cq.phys_cqe = phys_cq;
+    io_cq.head = 0;
+    io_cq.phase = 1;
+
+    nvme_init_queue_common(ctrl, &io_sq.common, 2, 4);
+    io_sq.phys_sqe = phys_sq;
+    io_sq.cq = &io_cq;
+    io_sq.head = 0;
+    io_sq.tail = 0;
+
+    /* position-unique pattern: a page swap or truncation must show up */
+    for (i = 0; i < NVME_MDTS_TEST_LEN / 4; i++) {
+        wbuf[i] = i * 0x9e3779b1u ^ 0xa5a5a5a5u;
+    }
+
+    wbuf_phys = guest_alloc(ctrl->alloc, NVME_MDTS_TEST_LEN);
+    qtest_memwrite(qts, wbuf_phys, wbuf, NVME_MDTS_TEST_LEN);
+    nvme_mdts_test_rw(qts, &io_sq, NVME_CMD_WRITE, 100, wbuf_phys);
+
+    rbuf_phys = guest_alloc(ctrl->alloc, NVME_MDTS_TEST_LEN);
+    nvme_mdts_test_rw(qts, &io_sq, NVME_CMD_READ, 101, rbuf_phys);
+    qtest_memread(qts, rbuf_phys, rbuf, NVME_MDTS_TEST_LEN);
+
+    g_assert_cmpmem(rbuf, NVME_MDTS_TEST_LEN, wbuf, NVME_MDTS_TEST_LEN);
+
+    qpci_iounmap(ctrl->pdev, ctrl->bar);
+    g_free(ctrl->pdev);
+    qpci_free_pc(bus);
+    alloc_destroy(&alloc);
+    qtest_quit(qts);
+    g_unlink(img_path);
+}
+
 static void nvme_register_nodes(void)
 {
     QOSGraphEdgeOptions opts = {
@@ -587,6 +1079,18 @@ static void nvme_register_nodes(void)
     qos_add_test("reg-read", "nvme", nvmetest_reg_read_test, NULL);
 
     qos_add_test("migrate", "nvme", test_migrate, NULL);
+    qos_add_test("cid-conflict", "nvme", test_cid_conflict, NULL);
+    qos_add_test("cid-conflict-both-complete", "nvme",
+                 test_cid_conflict_both_complete, NULL);
+    qos_add_test("io-cid-conflict", "nvme", test_io_cid_conflict, NULL);
+
+    /*
+     * Not a qos_add_test(): this needs its own qemu instance with a real
+     * file-backed drive to verify data round-trips, whereas the shared
+     * "nvme" node above is wired to a null-co:// drive (writes discarded,
+     * reads always zero) for all the other tests on this node.
+     */
+    qtest_add_func("/nvme/mdts-4m-rw-verify", test_mdts_4m_rw_verify);
 }
 
 libqos_init(nvme_register_nodes);

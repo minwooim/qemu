@@ -922,6 +922,7 @@ static uint16_t nvme_map_prp(NvmeCtrl *n, NvmeSg *sg, uint64_t prp1,
              */
             nents = (n->page_size - (prp2 & (n->page_size - 1))) >> 3;
             prp_trans = MIN(n->max_prp_ents, nents) * sizeof(uint64_t);
+            trace_pci_nvme_map_prp_list_page(prp2, nents);
             ret = nvme_addr_read(n, prp2, (void *)prp_list, prp_trans);
             if (ret) {
                 trace_pci_nvme_err_addr_read(prp2);
@@ -942,6 +943,7 @@ static uint16_t nvme_map_prp(NvmeCtrl *n, NvmeSg *sg, uint64_t prp1,
                     nents = (len + n->page_size - 1) >> n->page_bits;
                     nents = MIN(nents, n->max_prp_ents);
                     prp_trans = nents * sizeof(uint64_t);
+                    trace_pci_nvme_map_prp_list_page(prp_ent, nents);
                     ret = nvme_addr_read(n, prp_ent, (void *)prp_list,
                                          prp_trans);
                     if (ret) {
@@ -8768,7 +8770,12 @@ static bool nvme_check_params(NvmeCtrl *n, Error **errp)
         host_memory_backend_set_mapped(n->pmr.dev, true);
     }
 
-    if (!n->params.mdts || ((1 << n->params.mdts) + 1) > IOV_MAX) {
+    /*
+     * A page-aligned transfer at the mdts limit needs exactly (1 << mdts)
+     * mappings; nvme_map_addr() still guards the rare misaligned transfer
+     * that would need one more than that against exceeding IOV_MAX.
+     */
+    if (!n->params.mdts || (1 << n->params.mdts) > IOV_MAX) {
         error_setg(errp, "mdts exceeds IOV_MAX");
         return false;
     }

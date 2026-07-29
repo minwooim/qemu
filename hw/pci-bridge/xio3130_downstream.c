@@ -50,6 +50,7 @@ static void xio3130_downstream_write_config(PCIDevice *d, uint32_t address,
     pci_bridge_write_config(d, address, val, len);
     pcie_cap_flr_write_config(d, address, val, len);
     pcie_cap_slot_write_config(d, slt_ctl, slt_sta, address, val, len);
+    pcie_cap_lnkctl_write_config(d, address, val, len);
     pcie_aer_write_config(d, address, val, len);
 }
 
@@ -59,6 +60,7 @@ static void xio3130_downstream_reset(DeviceState *qdev)
 
     pcie_cap_deverr_reset(d);
     pcie_cap_slot_reset(d);
+    pcie_cap_lnkctl_ld_reset(d);
     pcie_cap_arifwd_reset(d);
     pci_bridge_reset(qdev);
 }
@@ -96,6 +98,7 @@ static void xio3130_downstream_realize(PCIDevice *d, Error **errp)
     pcie_cap_flr_init(d);
     pcie_cap_deverr_init(d);
     pcie_cap_slot_init(d, s);
+    pcie_cap_lnkctl_ld_init(d);
     pcie_cap_arifwd_init(d);
 
     pcie_chassis_create(s->chassis);

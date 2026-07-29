@@ -396,6 +396,60 @@ void pcie_cap_lnkctl_reset(PCIDevice *dev)
                                  PCI_EXP_LNKCTL_CCC | PCI_EXP_LNKCTL_ES);
 }
 
+static void pcie_cap_update_power(PCIDevice *hotplug_dev);
+
+/*
+ * PCIe r6.0, 7.5.3.7: Link Disable is only implemented by Downstream Ports.
+ * Make the bit writable there; it stays hardwired to 0 (read-only) for
+ * every other PCIe capability user, e.g. endpoints.
+ */
+void pcie_cap_lnkctl_ld_init(PCIDevice *dev)
+{
+    pci_word_test_and_set_mask(dev->wmask + dev->exp.exp_cap + PCI_EXP_LNKCTL,
+                               PCI_EXP_LNKCTL_LD);
+}
+
+void pcie_cap_lnkctl_ld_reset(PCIDevice *dev)
+{
+    uint8_t *exp_cap = dev->config + dev->exp.exp_cap;
+
+    pci_word_test_and_clear_mask(exp_cap + PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_LD);
+    pcie_sync_bridge_lnk(dev);
+    pci_word_test_and_set_mask(exp_cap + PCI_EXP_LNKSTA, PCI_EXP_LNKSTA_DLLLA);
+    pcie_cap_update_power(dev);
+}
+
+/*
+ * PCIe r6.0, 7.5.3.7: setting Link Disable on a Downstream Port tears down
+ * the Link. The component on the other end becomes as unreachable as an
+ * unplugged device: its config space and BARs stop responding. Unlike Hot
+ * Reset/Secondary Bus Reset, this does *not* reset the component's internal
+ * state, so we only gate reachability here instead of touching the child.
+ */
+void pcie_cap_lnkctl_write_config(PCIDevice *dev,
+                                  uint32_t addr, uint32_t val, int len)
+{
+    uint32_t pos = dev->exp.exp_cap;
+    uint8_t *exp_cap = dev->config + pos;
+
+    if (!ranges_overlap(addr, len, pos + PCI_EXP_LNKCTL, 2)) {
+        return;
+    }
+
+    if (pci_get_word(exp_cap + PCI_EXP_LNKCTL) & PCI_EXP_LNKCTL_LD) {
+        pci_word_test_and_clear_mask(exp_cap + PCI_EXP_LNKSTA,
+                                     PCI_EXP_LNKSTA_DLLLA |
+                                     PCI_EXP_LNKSTA_NLW | PCI_EXP_LNKSTA_CLS);
+    } else {
+        /* Instant retrain: come back up at the best mutually supported rate. */
+        pcie_sync_bridge_lnk(dev);
+        pci_word_test_and_set_mask(exp_cap + PCI_EXP_LNKSTA,
+                                   PCI_EXP_LNKSTA_DLLLA);
+    }
+
+    pcie_cap_update_power(dev);
+}
+
 static void hotplug_event_update_event_status(PCIDevice *dev)
 {
     uint32_t pos = dev->exp.exp_cap;
@@ -465,12 +519,16 @@ static void pcie_cap_update_power(PCIDevice *hotplug_dev)
     PCIBus *sec_bus = pci_bridge_get_sec_bus(PCI_BRIDGE(hotplug_dev));
     uint32_t sltcap = pci_get_long(exp_cap + PCI_EXP_SLTCAP);
     uint16_t sltctl = pci_get_word(exp_cap + PCI_EXP_SLTCTL);
+    uint16_t lnkctl = pci_get_word(exp_cap + PCI_EXP_LNKCTL);
     bool power = true;
 
     if (sltcap & PCI_EXP_SLTCAP_PCP) {
         power = (sltctl & PCI_EXP_SLTCTL_PCC) == PCI_EXP_SLTCTL_PWR_ON;
         /* Don't we need to check also (sltctl & PCI_EXP_SLTCTL_PIC) ? */
     }
+
+    /* A disabled Link makes whatever is below it just as unreachable. */
+    power &= !(lnkctl & PCI_EXP_LNKCTL_LD);
 
     pci_for_each_device(sec_bus, pci_bus_num(sec_bus),
                         pcie_set_power_device, &power);
@@ -1173,6 +1231,14 @@ void pcie_sync_bridge_lnk(PCIDevice *bridge_dev)
     PCIBus *bus = pci_bridge_get_sec_bus(br);
     PCIDevice *target = bus->devices[0];
     uint8_t *exp_cap = bridge_dev->config + bridge_dev->exp.exp_cap;
+
+    /*
+     * While the Link is disabled there is nothing to sync: negotiated
+     * width/speed are meaningless and the far end isn't reachable to ask.
+     */
+    if (pci_get_word(exp_cap + PCI_EXP_LNKCTL) & PCI_EXP_LNKCTL_LD) {
+        return;
+    }
     uint16_t lnksta, lnkcap = pci_get_word(exp_cap + PCI_EXP_LNKCAP);
 
     if (!target || !target->exp.exp_cap) {
